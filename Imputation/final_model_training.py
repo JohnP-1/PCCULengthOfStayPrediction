@@ -1,0 +1,243 @@
+import pandas as pd
+import random
+import os.path as path
+from DataLoader import *
+from GaussianProcessRegressorGPU import RbfModule, VariationalModule
+from sklearn.linear_model import BayesianRidge
+from IterativeImputer import IterativeImputerClass
+from imputation_helper_functions import *
+from helper_functions import *
+import torch
+import gpytorch
+from skorch.probabilistic import GPRegressor
+import pickle
+import dill
+
+seed = 10
+
+random.seed(seed)
+np.random.seed(seed)
+torch.manual_seed(seed)
+
+data_path_physiology = ''
+data_path_demographics = ''
+
+# data_removal_fracs = [0.05, 0.1, 0.2, 0.4]
+# alpha_1_list = [1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1e1, 1e2, 1e3, 1e4, 1e5]
+# alpha_2_list = [1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1e1, 1e2, 1e3, 1e4, 1e5]
+# lambda_1_list = [1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1e1, 1e2, 1e3, 1e4, 1e5]
+# lambda_2_list = [1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1e1, 1e2, 1e3, 1e4, 1e5]
+# n_experiments = 100
+individual_models = False
+
+target_columns = ['RR', 'HRT', 'BPs', 'BPd', 'BPm', 'ICPm', 'SaO2', 'T1', 'T2', 'ETCO2', 'CPP']
+# static_columns = ['Time Stamp', 'NUMBER', 'Time Stamp Norm', 'SECONDS', 'MINUTES', 'HOURS', 'DAYS', 'Missing']
+
+demographic_data = load_demographic_data(filepath=data_path_demographics,
+                                            filename='Demographic.xlsx').reset_index(drop=True)
+
+# print(list(demographic_data.columns))
+
+data = load_selection_data(demographic_data, filepath=data_path_physiology)
+
+alpha_1 = 0.001
+alpha_2 = 10
+lambda_1 = 100
+lambda_2 = 1e-5
+
+parameters = {'alpha_1': alpha_1,
+              'alpha_2': alpha_2,
+              'lambda_1': lambda_1,
+              'lambda_2': lambda_2}
+
+estimator = BayesianRidge(**parameters)
+
+patient_ids = list(data['NUMBER'].unique())
+# patient_ids = patient_ids[0:2]
+
+cut_off_length = 2 #hours
+cutt_off_n = cut_off_length * 60
+n_measurements_min = 4
+
+# Create indicator columns
+data['n_valid_measurements'] = 0
+data['use_for_impute'] = 0
+for column in target_columns:
+    data[f'missing_{column}_startup'] = 0
+    data[f'missing_{column}_shutdown'] = 0
+    data[f'missing_{column}_missing'] = 0
+    data[f'missing_{column}_missing_all'] = 0
+    data[f'missing_{column}_missing_chunk'] = 0
+    data[f'missing_{column}_imputed'] = 0
+
+# Detect startup, shutdown, all_missing, missing_chunk
+data_list = []
+for patient_id in patient_ids:
+    data_patient = data[data['NUMBER'] == patient_id]
+    data_patient.loc[:, 'Time Stamp'] = pd.to_datetime(data_patient['Time Stamp'])
+    data_patient = data_patient.sort_values('Time Stamp').reset_index(drop=True)
+    data_patient.loc[:, 'n_valid_measurements'] = len(target_columns) - data_patient[target_columns].isnull().sum(
+        axis=1)
+    for column in target_columns:
+        data_patient.loc[data_patient[data_patient[column].isna()].index, f'missing_{column}_missing'] = 1
+        if data_patient[column].isnull().all():
+            data_patient.loc[:, f'missing_{column}_missing_all'] = 1
+        else:
+            start_index = data_patient[column].first_valid_index()
+            end_index = data_patient[column].last_valid_index()
+            if start_index > 0:
+                data_patient.loc[0:start_index-1, f'missing_{column}_startup'] = 1
+            if end_index < data_patient.shape[0]:
+                data_patient.loc[end_index+1:, f'missing_{column}_shutdown'] = 1
+            nan_chunks = find_nan_chunks(data=data_patient, column=column, n_cutt_off=cutt_off_n)
+            for nan_chunk in nan_chunks:
+                data_patient.loc[nan_chunk[0]:nan_chunk[0]+nan_chunk[1], f'missing_{column}_missing_chunk'] = 1
+
+    idxs = data_patient[(data_patient['n_valid_measurements']>=n_measurements_min)].index
+    data_patient.loc[idxs, 'use_for_impute'] = 1
+
+    if len(idxs)> 0:
+        data_list.append(data_patient)
+
+data = pd.concat(data_list, axis=0).reset_index(drop=True)
+
+full_data = []
+
+for patient_id in data['NUMBER'].unique():
+    data_patient = data[data['NUMBER'] == patient_id]
+    data_patient = data_patient[data_patient['use_for_impute']==1]
+    if patient_id == 'Q00130':
+        data_patient.to_csv('example.csv')
+    # Determine the number of rows that need to have valid measurements for the measurement column to be included
+    # Iterate for each measurement column
+    for column in target_columns:
+        # if all measurements are nan then fill with the global median
+        if data_patient[column].isnull().all():
+            data_patient[column].fillna(np.nanmedian(data[column]))
+        nan_chunks = find_nan_chunks(data=data_patient, column=column, n_cutt_off=cutt_off_n)
+        for nan_chunk in nan_chunks:
+            data_patient.loc[nan_chunk[0]:nan_chunk[0] + nan_chunk[1], column] = np.nanmean(data_patient.loc[:, column])
+        # else:
+        #     data_patient[column] = data_patient[column].fillna(np.nanmedian(data_patient[column]))
+
+    # Determine the number of rows that need to have valid measurements for the measurement column to be included
+    # Iterate for each measurement column
+    # for column in target_columns:
+    #     # if all measurements are nan then fill with the global median
+    #     if data_patient[column].isnull().all():
+    #         data_patient[column].fillna(np.nanmedian(data[column]))
+    #     else:
+    #         data_patient[column] = data_patient[column].fillna(np.nanmedian(data_patient[column]))
+
+    full_data.append(data_patient)
+
+# for patient_id in patient_ids:
+#     data_patient = data[data['NUMBER'] == patient_id].reset_index(drop=True)
+#     # Determine the number of rows that need to have valid measurements for the measurement column to be included
+#     # Iterate for each measurement column
+#     for column in target_columns:
+#         i = data_patient[column].isnull()
+#         print(patient_id, column, data_patient[column][~i].shape[0])
+#         if data_patient[column][~i].shape[0] == 0:
+#             data_patient[column] = np.nanmedian(data[column])
+#         else:
+#             m = ~(data_patient[column].groupby(i.ne(i.shift()).cumsum().values).transform('size').le(cutt_off_n) & i)
+#             m_nan = [(m == True) & (data_patient[column].isnull() == True)]
+#             data_patient.loc[data_patient[column][m_nan[0]].index, column] = np.nanmedian(data_patient[column])
+#
+#     full_data.append(data_patient)
+
+patient_data = pd.concat(full_data, axis=0)
+
+# print(data.index)
+# print(patient_data.index)
+
+# patient_data.to_csv()
+
+include_lags = True
+n_lags = 2
+include_covariates = True
+
+print(f'% nan to be imputed: {(patient_data[target_columns].isna().sum()/(patient_data[target_columns].shape[0]))*100}')
+
+if include_lags:
+    patient_data = process_lags(patient_data, n_lags=n_lags, target_columns=target_columns)
+
+# Add age and sex to the covariates:
+
+patient_data_list = []
+for patient_id in patient_data['NUMBER'].unique():
+    patient_data_temp = patient_data[patient_data['NUMBER'] == patient_id].copy()
+    patient_age = demographic_data[demographic_data['NUMBER'] == patient_id]['AGEYR'].iloc[0]
+    patient_sex = demographic_data[demographic_data['NUMBER'] == patient_id]['SEX'].iloc[0]
+    if patient_sex == 'Male':
+        patient_sex = 0
+    else:
+        patient_sex = 1
+    # print(patient_age)
+    # print(patient_sex)
+    patient_data_temp.loc[patient_data_temp.index, 'AGEYR'] = patient_age
+    patient_data_temp.loc[patient_data_temp.index, 'SEX'] = patient_sex
+    patient_data_list.append(patient_data_temp)
+
+patient_data = pd.concat(patient_data_list, axis=0)
+
+covariate_columns = ['AGEYR', 'SEX']
+static_columns = []
+
+for column in list(patient_data.columns):
+    if column not in target_columns and column.split('_')[0] in target_columns:
+        covariate_columns.append(column)
+    elif column not in target_columns and column.split('_')[0] not in target_columns:
+        static_columns.append(column)
+
+# print(covariate_columns)
+if include_covariates:
+    data_covariates = patient_data[covariate_columns]
+else:
+    data_covariates = None
+
+imputer = IterativeImputerClass(estimator=estimator,
+                                estimator_type='BayesianRidge',
+                                imputation_order='ascending',
+                                sample_posterior=False,
+                                inducing_points=False,
+                                max_iter=10,
+                                tol=1e-4,
+                                random_state=seed)
+
+imputed_data = imputer.fit(X_train=patient_data[target_columns], X_cov=patient_data[covariate_columns])
+
+
+imputed_data = pd.concat([imputed_data, patient_data[static_columns]], axis=1)
+
+# imputed_data.to_csv('imputed_data.csv')
+
+data_final = data.copy()
+
+data_final.loc[imputed_data.index, imputed_data.columns] = imputed_data
+
+for column in target_columns:
+    data_final.loc[data_final[data_final[f'missing_{column}_missing_all']==1].index, column] = np.nan
+    data_final.loc[data_final[data_final[f'missing_{column}_missing_chunk'] == 1].index, column] = np.nan
+    data_final.loc[data_final[data_final[f'missing_{column}_startup'] == 1].index, column] = np.nan
+    data_final.loc[data_final[data_final[f'missing_{column}_shutdown'] == 1].index, column] = np.nan
+
+# print(imputed_data.shape)
+
+path_imputed = ''
+#
+# for patient_id in patient_ids:
+#     data_patient = data[data['NUMBER']==patient_id]
+#     data_patient.to_csv(path.join(path_imputed, patient_id + '.csv'), index=False)
+
+for patient_id in patient_ids:
+    data_patient = data_final[data_final['NUMBER']==patient_id]
+    data_patient.to_csv(path.join(path_imputed, patient_id + '.csv'), index=False)
+
+final_results_save = ''
+handle = path.join(final_results_save, 'final_model.pkl')
+
+
+
+
